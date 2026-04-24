@@ -1,0 +1,86 @@
+# =============================================================================
+# PART A: Basic CI Workflow
+# =============================================================================
+# Runs on every push to ensure the project builds successfully.
+# Executes linting, testing, and build verification for both frontend & backend.
+# =============================================================================
+
+name: "CI – Build & Test"
+
+on:
+  push:
+    branches: ["*"]           # Run on every push to any branch
+  pull_request:
+    branches: [main, develop] # Also run on PRs targeting main/develop
+
+# Cancel in-progress runs for the same branch (saves runner minutes)
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "20"
+  JAVA_VERSION: "17"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Frontend (React) – Lint, Test, Build Check
+  # ---------------------------------------------------------------------------
+  frontend-ci:
+    name: "Frontend CI"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./frontend
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Run tests
+        run: npm test -- --coverage --watchAll=false
+        env:
+          CI: true
+
+      - name: Verify build
+        run: npm run build
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Backend (Spring Boot) – Compile, Test, Package Check
+  # ---------------------------------------------------------------------------
+  backend-ci:
+    name: "Backend CI"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./backend
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup JDK ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: "temurin"
+          cache: "maven"
+
+      - name: Run tests
+        run: mvn test -B
+
+      - name: Verify package
+        run: mvn package -B -DskipTests

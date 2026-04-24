@@ -1,0 +1,245 @@
+# =============================================================================
+# PART C: Full CI/CD Pipeline
+# =============================================================================
+# Complete pipeline triggered on merge to main:
+#   1. Build & test both frontend and backend
+#   2. Deploy backend   → AWS EC2 via SSH (Docker Compose)
+#   3. Deploy frontend  → Firebase Hosting (linked to custom domain)
+#   4. Post-deploy health checks & Slack/Discord notification
+# =============================================================================
+
+name: "CI/CD – Full Pipeline"
+
+on:
+  push:
+    branches: [main]          # Auto-deploy on merge to main
+  workflow_dispatch:           # Manual trigger for hotfixes
+    inputs:
+      deploy_target:
+        description: "What to deploy"
+        type: choice
+        options: [all, frontend-only, backend-only]
+        default: all
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  NODE_VERSION: "20"
+  JAVA_VERSION: "17"
+  REGISTRY: ghcr.io
+  BACKEND_IMAGE: ghcr.io/${{ github.repository }}/backend
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  STAGE 1 – BUILD & TEST
+# ═══════════════════════════════════════════════════════════════════════════════
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1a. Frontend: Install → Lint → Test → Build
+  # ---------------------------------------------------------------------------
+  test-frontend:
+    name: "Test Frontend"
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'push' ||
+      github.event.inputs.deploy_target != 'backend-only'
+    defaults:
+      run:
+        working-directory: ./frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint --if-present
+      - run: npm test -- --coverage --watchAll=false
+        env: { CI: "true" }
+      - run: npm run build
+        env:
+          REACT_APP_API_URL: ${{ vars.PRODUCTION_API_URL }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build
+          path: frontend/build/
+
+  # ---------------------------------------------------------------------------
+  # 1b. Backend: Compile → Test → Package JAR → Docker Image
+  # ---------------------------------------------------------------------------
+  test-backend:
+    name: "Test & Dockerize Backend"
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'push' ||
+      github.event.inputs.deploy_target != 'frontend-only'
+    defaults:
+      run:
+        working-directory: ./backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+          cache: maven
+
+      - name: Test & Package
+        run: mvn clean package -B
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-jar
+          path: backend/target/*.jar
+
+      # Push Docker image for EC2 deployment
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v5
+        with:
+          context: ./backend
+          file: ./docker/Dockerfile.backend
+          push: true
+          tags: |
+            ${{ env.BACKEND_IMAGE }}:latest
+            ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  STAGE 2 – DEPLOY
+# ═══════════════════════════════════════════════════════════════════════════════
+
+  # ---------------------------------------------------------------------------
+  # 2a. Deploy Backend → AWS EC2 via SSH + Docker
+  # ---------------------------------------------------------------------------
+  deploy-backend:
+    name: "Deploy Backend → EC2"
+    runs-on: ubuntu-latest
+    needs: test-backend
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_API_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to EC2 via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+
+            echo "▶ Logging in to GHCR..."
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+            echo "▶ Pulling latest backend image..."
+            docker pull ${{ env.BACKEND_IMAGE }}:${{ github.sha }}
+            docker tag  ${{ env.BACKEND_IMAGE }}:${{ github.sha }} backend:current
+
+            echo "▶ Restarting backend service..."
+            cd /opt/app
+            docker compose down backend
+            docker compose up -d backend
+
+            echo "▶ Waiting for health check..."
+            for i in $(seq 1 30); do
+              if curl -sf http://localhost:8080/actuator/health > /dev/null; then
+                echo "✔ Backend is healthy"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "✘ Health check failed after 60s"
+            exit 1
+
+  # ---------------------------------------------------------------------------
+  # 2b. Deploy Frontend → Firebase Hosting (with custom domain)
+  # ---------------------------------------------------------------------------
+  deploy-frontend:
+    name: "Deploy Frontend → Firebase"
+    runs-on: ubuntu-latest
+    needs: test-frontend
+    environment:
+      name: production
+      url: https://yourdomain.com
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download frontend build
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-build
+          path: frontend/build/
+
+      - name: Deploy to Firebase Hosting
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          channelId: live           # Deploy to the live channel
+          projectId: ${{ vars.FIREBASE_PROJECT_ID }}
+        env:
+          FIREBASE_CLI_EXPERIMENTS: webframeworks
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  STAGE 3 – POST-DEPLOY VERIFICATION & NOTIFICATIONS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+  # ---------------------------------------------------------------------------
+  # 3. Smoke Tests & Notification
+  # ---------------------------------------------------------------------------
+  post-deploy:
+    name: "Verify & Notify"
+    runs-on: ubuntu-latest
+    needs: [deploy-backend, deploy-frontend]
+    if: always()
+
+    steps:
+      - name: Health check – Backend API
+        if: needs.deploy-backend.result == 'success'
+        run: |
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+            "${{ vars.PRODUCTION_API_URL }}/actuator/health")
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Backend returned HTTP $STATUS"
+            exit 1
+          fi
+          echo "✔ Backend API is live (HTTP 200)"
+
+      - name: Health check – Frontend
+        if: needs.deploy-frontend.result == 'success'
+        run: |
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+            "https://yourdomain.com")
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Frontend returned HTTP $STATUS"
+            exit 1
+          fi
+          echo "✔ Frontend is live (HTTP 200)"
+
+      - name: Notify on Slack
+        if: always()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "${{ job.status == 'success' && '✅' || '❌' }} *Deploy ${{ github.sha }}*\nBackend: ${{ needs.deploy-backend.result }}\nFrontend: ${{ needs.deploy-frontend.result }}\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
